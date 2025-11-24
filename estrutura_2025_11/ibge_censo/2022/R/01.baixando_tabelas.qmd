@@ -1,0 +1,558 @@
+# Baixando tabelas do Censo 2022
+
+## Setores Censitários
+
+### Carregando as bibliotecas
+
+```{r 'bibliotecas'}
+#Bibliotecas para gerenciamento de arquivos: 
+library(here) #Referencia o endereço a partir do local em que o arquivo .proj está salvo
+
+library(readxl) #Permite a leitura de arquivos de excel
+
+#Bibliotecas para tratamento de tabelas
+library(dplyr) #Permite o tratamento de dataframes
+library(data.table) #Permite realizar operações de forma vetorizada
+
+library(stringr) #Modifica strings
+library(future.apply)
+
+#Bibliotecas de tratamento de dados geográficos
+library(sf)
+
+#Determinando o diretório de trabalho:
+setwd(here("ibge_censo/2022")) 
+```
+
+### Cria as pastas para salvar os arquivos
+
+Define a estrutura de pastas onde os arquivos serão salvos:
+
+```{r, 'baixar_arquivos'}
+centroides_pasta <- "Dados/dados_brutos/setores_censitarios/gpkg/centroides" #Caminho para as pastas
+dir.create(centroides_pasta, recursive = TRUE) #Cria as pastas
+```
+
+## Baixar listagem de municípios do IBGE (2010)
+
+```{r 'baixar_lista_munic'}
+
+# Baixar listagem de municípios do IBGE (2010)
+#Aumenta o tempo limite de download (timeout) para 1000 segundos, pois os arquivos do IBGE podem ser grandes e demorar para baixar.
+options(timeout = 10000) 
+
+##Link para download do documento
+url_munic <- "https://geoftp.ibge.gov.br/recortes_para_fins_estatisticos/malha_de_setores_censitarios/censo_2010/base_de_faces_de_logradouros_versao_2010/1_Leia_me/composicao_dos_arquivos_da_Base_de_Faces_de_Logradouros_do_CD2010.xls"
+
+##Endereço para o documetno ser salvo
+lista_munic_xls <- "Dados/dados_brutos/composicao_dos_arquivos_da_Base_de_Faces_de_Logradouros_do_CD2010.xls"
+
+if (!file.exists(lista_munic_xls)) { #Verifica se o arquivo já não existe
+  message("Baixando lista de municípios de 2010...")
+  download.file(url_munic, destfile = lista_munic_xls, mode = "wb") #Baixa o arquivo
+  message("Download concluído.")
+} else {
+  message("Arquivo de lista de municípios de 2010 já existe. Pulando download.")
+}
+```
+
+### Definição da função auxiliar "centroide":
+
+Cria uma função para calcular o centróide (o "ponto central") de uma forma geométrica (polígono). Essa função é inteligente: ela primeiro calcula o centróide padrão. Se esse ponto cair fora do polígono (o que pode acontecer em setores com formatos côncavos, como a letra 'C'), a função calcula um "ponto na superfície" (st_point_on_surface), garantindo que o ponto resultante esteja sempre dentro dos limites do setor censitário.
+
+```{r 'funcao_centroide'}
+#Cria função para identificar centro do polígono
+#Baseado em: https://stackoverflow.com/questions/52522872/r-sf-package-centroid-within-polygon
+centroide <- function(poly) {
+
+  # Checar se centróide está dentro do polígono
+  centroid <- poly %>% st_centroid()
+  in_poly  <- st_within(centroid, poly, sparse = FALSE)[[1]]
+
+  # Se estiver, retorná-lo
+  if (in_poly) {
+    return(centroid)
+  } else {
+    # Se não, calcular um point on surface e retorná-lo
+    centroid_in_poly <- st_point_on_surface(poly)
+    return(centroid_in_poly)
+  }
+
+}
+```
+
+### Download dos Arquivos dos Setores Censitários:
+
+O script entra em um loop, passando por cada estado (UF) do Brasil. Para cada estado, ele monta a URL de download do arquivo .gpkg (um formato de banco de dados geoespacial) contendo a malha de setores censitários preliminar de 2022. Verificação: Antes de baixar, ele verifica se o arquivo já existe na pasta de destino. O download só é realizado se o arquivo não for encontrado.
+
+Validação do Download: O script verifica o tamanho esperado do arquivo no servidor antes de iniciar o download. Após o término, ele compara o tamanho do arquivo baixado com o tamanho esperado. Se os tamanhos forem diferentes (indicando um download corrompido ou incompleto), ele registra o erro em um arquivo de log (erros_download_arquivos.csv) e apaga o arquivo defeituoso. Cálculo dos Centróides (Processo Demorado):
+
+```{r, 'lista_ufs'}
+#Lista de Estados
+#O script lê um arquivo Excel de 2010 que contém uma lista de municípios brasileiros. A partir deste arquivo, ele extrai uma lista única de códigos de Unidade da Federação (UF), que será usada para iterar e baixar os dados de cada estado.
+
+arqs <- setDT(read_excel(lista_munic_xls, col_types = 'text')) #Lê o documento 
+
+arqs[, cod_uf := str_sub(Município, 1,2)] #Cria a coluna 'cod_uf'
+
+ufs <- arqs %>% select(cod_uf, UF) #Separa só a coluna 'cod_uf'
+ufs <-unique(ufs[order(cod_uf)]) #Limpa coluna
+```
+
+### Baixa Malhas Territoriais, por Estado
+
+```{r 'download_malhas'}
+#Link para download das malhas territoriais:
+base_url <- 'https://geoftp.ibge.gov.br/organizacao_do_territorio/malhas_territoriais/malhas_de_setores_censitarios__divisoes_intramunicipais/censo_2022_preliminar/setores/gpkg/UF'
+
+#Loop para baixar os dados:
+# Puxar as bases de dados
+for (cod in ufs$cod_uf) {
+  # cod_uf <- ufs$COD_UF[4]
+  print(paste("UF:", cod))
+
+  # Puxar arquivos .gpkg do site do IBGE - versão preliminar 2022
+    #Selecionando a sigla
+   sigla_uf <- arqs[cod_uf == cod] #Separa só as linhas do est
+   sigla_uf <- unique(sigla_uf[, .(UF)]) #Limpa coluna
+    
+  
+  # Baixar somente se arquivo ainda não existir na pasta - para manter o padrão
+  gpkg_file <- paste0("Dados/dados_brutos/setores_censitarios/gpkg/", sigla_uf, '_Malha_Preliminar_2022.gpkg')
+
+  if (!file.exists(gpkg_file)) {
+    url <- sprintf('%s/%s/%s_Malha_Preliminar_2022.gpkg', base_url, sigla_uf, sigla_uf)
+
+    # Puxar tamanho do arquivo de download
+    response <- httr::HEAD(url)
+    download_size <- as.numeric(httr::headers(response)[["Content-Length"]])
+
+    result <- try({ download.file(url, gpkg_file, mode = "wb")} , silent = T)
+
+    # Comparar tamanhos previsto x efetivamente baixado - se forem diferentes,
+    # registrar em um arquivo de log
+    if (file.size(gpkg_file) != download_size) {
+      download_error <- data.frame(erro_download = cod_uf, tipo = 'setor censitário (gkpg)')
+      out_file <- sprintf('%s/%s/erros_download_arquivos.csv', "Dados/dados_brutos/setores_censitarios", ano)
+      if (file.exists(out_file)) {
+        write_delim(download_error, out_file, delim = ';', append = TRUE)
+      } else {
+        write_delim(download_error, out_file, delim = ';', append = FALSE)
+      }
+      # Remover arquivo com erro
+      file.remove(gpkg_file)
+    }
+  }
+}
+```
+
+### Baixa os Centróides dos Setores Censitários
+
+Após baixar os dados, o script inicia a etapa mais intensiva. **Esta etapa pode levar mais de 3 horas**, dependendo da conexão de internet. Ele novamente entra em um loop por cada estado. Para cada estado, ele abre o arquivo .gpkg que foi baixado. Em seguida, ele entra em um segundo loop, desta vez passando por cada setor censitário individualmente dentro do arquivo do estado. Para cada setor, ele utiliza a função centroide_no_poligono para encontrar o ponto central. As coordenadas (latitude e longitude) do ponto central são extraídas. O resultado (código do setor, latitude e longitude) é salvo em um arquivo .csv específico para aquele estado, sendo adicionado linha a linha para otimizar o uso de memória.
+
+```{r, processando_centroides}
+#Salvando o horário de início do processamento:
+start_run <- Sys.time()
+
+# --- Configuração do Processamento Paralelo ---
+# Isso configura o R para usar todos os núcleos disponíveis, menos um, 
+# para que o sistema operacional continue responsivo.
+# Você pode ajustar o número de workers conforme sua necessidade.
+plan(multisession, workers = availableCores() - 1)
+
+# --- Função para Processar um Único Estado (UF) ---
+# É uma boa prática encapsular a lógica repetida em uma função.
+processar_uf <- function(cod_uf, pasta_saida) {
+  
+  message(paste("Iniciando processamento para a UF:", cod_uf))
+  
+  # Definir arquivo de saída e verificar se já existe
+  out_RDS <- file.path(pasta_saida, paste0(cod_uf, '_centroides_setores.RDS'))
+  
+  if (file.exists(out_RDS)) {
+    message(paste("Arquivo já existe para", cod_uf, ". Pulando."))
+    return(NULL) # Retorna NULL para indicar que nada foi feito
+  }
+  
+  # Caminho para o arquivo de dados brutos
+  caminho_gpkg <- file.path('Dados/dados_brutos/setores_censitarios/gpkg', paste0(cod_uf, '_Malha_Preliminar_2022.gpkg'))
+  
+  if (!file.exists(caminho_gpkg)) {
+    warning(paste("Arquivo GPKG não encontrado para", cod_uf, ". Pulando."))
+    return(NULL)
+  }
+  
+  # --- Lógica Vetorizada (Otimização Principal) ---
+  centroides_final <- read_sf(caminho_gpkg, int64_as_string = TRUE) %>%
+    select(CD_SETOR) %>%
+    arrange(CD_SETOR) %>%
+    # Garante que as geometrias são válidas antes de calcular o ponto
+    st_make_valid() %>%
+    # st_point_on_surface é garantido que estará dentro do polígono.
+    mutate(geom = st_point_on_surface(geom)) %>%
+    # Extrai as coordenadas LAT e LON da coluna de geometria
+    mutate(
+      lon = st_coordinates(geom)[, 1],
+      lat = st_coordinates(geom)[, 2]
+    ) %>%
+    # Remove a coluna de geometria para ter um dataframe simples
+    st_drop_geometry()
+  
+  # Gravar o dataframe completo de uma só vez
+  saveRDS(centroides_final, file = out_RDS)
+  
+  message(paste("Processamento concluído e salvo para a UF:", cod_uf))
+  
+  # Retorna o caminho do arquivo salvo para confirmação
+  return(out_RDS)
+}
+
+# --- Execução Paralela ---
+# Use future_lapply para aplicar a função a cada UF da sua lista em paralelo.
+# O resultado será uma lista com os caminhos dos arquivos gerados.
+resultados <- future_lapply(ufs$UF, function(uf) {
+  processar_uf(cod_uf = uf, pasta_saida = centroides_pasta)
+}, future.seed = TRUE) # future.seed = TRUE garante reprodutibilidade se houver aleatoriedade
+
+# Imprime um resumo dos arquivos que foram criados
+message("Processo finalizado. Arquivos criados:")
+print(unlist(resultados))
+
+
+#Quanto tempo demorou para rodar?
+print(paste0("Quanto tempo demorou para rodar?: ",  Sys.time() - start_run))
+```
+
+### Limpeza Final:
+
+Ao final do longo processo de cálculo, o script executa um último loop por todos os estados. Ele abre cada arquivo .RDS de centróides que foi gerado. Remove quaisquer linhas duplicadas que possam ter sido criadas acidentalmente. Salva o arquivo limpo, sobrescrevendo a versão anterior.
+
+```{r 'verificacao_centroides'}
+
+# Garantir que não há linhas repetidas
+for (cod in ufs$UF) {
+
+  message(paste("Processando: ", cod))
+
+  # Definir arquivo de saída por estado
+  out_RDS <- paste0(centroides_pasta, "/", cod, '_centroides_setores.RDS')
+  this <- setDT(readRDS(out_RDS))
+  this <- unique(this)
+
+  saveRDS(this, out_RDS)
+}
+```
+
+## Faces Logradouros
+
+Agora, iremos baixar e processar os dados geográficos das "faces de logradouros" (segmentos de ruas entre esquinas) do Censo Demográfico de 2022, disponibilizados pelo IBGE.
+
+O processo consiste nas seguintes etapas:
+
+Configuração Inicial: Define a estrutura de pastas para organizar os arquivos que serão baixados (ZIPs), os arquivos descompactados (Shapefiles) e os arquivos processados (GeoPackages).
+
+### Criando pasta "faces_logradouros"
+
+```{r, 'pasta_faces'}
+#Criando as pastas necessárias
+pasta_faces <- "Dados/dados_brutos/faces_logradouros"
+pasta_zips    <- sprintf('%s/00_ZIPS', pasta_faces)
+pasta_shps    <- sprintf('%s/01_SHPS', pasta_faces)
+pasta_gpkg    <- sprintf('%s/02_GPKG', pasta_faces)
+dir.create(pasta_zips, recursive = TRUE, showWarnings = FALSE)
+dir.create(pasta_shps, recursive = TRUE, showWarnings = FALSE)
+dir.create(pasta_gpkg, recursive = TRUE, showWarnings = FALSE)
+```
+
+### Lista os municípios
+
+```{r, lista_municipios}
+munics <- arqs[, .(cod_mun = Município)] #Separa só a coluna com o nome dos municípios
+munics <-unique(munics[order(cod_mun)]) #Limpa coluna de duplicatas
+```
+
+### Baixando os dados de faces de logradouros
+
+Download dos Dados: O script itera sobre todas as Unidades da Federação (UFs) do Brasil. Para cada uma, ele baixa o arquivo .zip contendo as faces de logradouros diretamente do site do IBGE, a menos que o arquivo já exista localmente. Ele também verifica se o download foi concluído com sucesso, comparando o tamanho do arquivo baixado com o esperado.
+
+```{r}
+# Puxar arquivos .zip do site do IBGE - versão 2022
+base_url <- 'https://geoftp.ibge.gov.br/recortes_para_fins_estatisticos/malha_de_setores_censitarios/censo_2022/base_de_faces_de_logradouros_versao_2022_censo_demografico/shp'
+
+# Puxar as bases de dados
+for (sigla_uf in ufs$UF) {
+
+  # Puxar arquivos .gpkg do site do IBGE - versão preliminar 2022
+
+  print(paste("Baixando dados de:", sigla_uf))
+
+  # Baixar somente se arquivo ainda não existir na pasta
+  zip_file <- sprintf('%s/%s_faces_de_logradouros_2022_shp.zip', pasta_zips, sigla_uf)
+
+  if (!file.exists(zip_file)) {
+    url <- sprintf('%s/%s_faces_de_logradouros_2022_shp.zip', base_url, sigla_uf)
+
+    # Puxar tamanho do arquivo de download
+    response <- httr::HEAD(url)
+    download_size <- httr::headers(response)[["Content-Length"]]
+
+    # Baixar arquivo
+    result <- try({ download.file(url, zip_file)} , silent = FALSE)
+
+    # Comparar tamanhos previsto x efetivamente baixado - se forem diferentes,
+    # registrar em um arquivo de log
+    if (file.size(zip_file) != download_size) {
+      download_error <- data.frame(erro_download = cod_uf, tipo = 'faces de logradouro (zip)')
+      out_file <- sprintf('%s/%s/erros_download_arquivos.RDS', pasta_faces, ano)
+      if (file.exists(out_file)) {
+        saveRDS(download_error, out_file)
+      } else {
+        saveRDS(download_error, out_file, delim = ';', append = FALSE)
+      }
+      # Remover arquivo com erro
+      file.remove(zip_file)
+      next
+    }
+
+  }
+
+
+  # Descompactar
+    unzip(zipfile = zip_file, exdir = pasta_shps)
+
+}
+```
+
+### Conversão para geopackage, por município
+
+Conversão para GeoPackage (.gpkg): Por fim, o script processa os arquivos .shp (shapefiles) descompactados para cada município. Ele lê cada arquivo, valida a geometria dos dados e os converte para o formato .gpkg (GeoPackage), que é mais moderno e eficiente. Essa conversão só é feita se o arquivo final ainda não existir.
+
+```{r, 'juntando_shps'}
+
+for (cod_uf in ufs$UF) {
+
+  out_folder   <- sprintf('%s/%s', pasta_gpkg, cod_uf)
+  if (!dir.exists(out_folder)) { dir.create(out_folder, showWarnings = FALSE) }
+
+  # Em 2022, cada arquivo já é de um município
+  shapes_folder <- sprintf('%s/%s', pasta_shps, cod_uf)
+  arqs <- list.files(shapes_folder, pattern = '.shp$', recursive = FALSE, full.names = TRUE)
+
+  for (arq in arqs) {
+    cod_muni <- str_replace(arq, paste0(shapes_folder, '/'), '') %>% str_extract('[0-9]{7}')
+    print(cod_muni)
+
+    # Rodar se arquivo já não estiver sido convertido em .gpkg
+    out_gpkg <- sprintf('%s/%s_v.gpkg', out_folder, cod_muni)
+    if (!file.exists(out_gpkg)) {
+      arq_face <- read_sf(arq, int64_as_string = TRUE)
+      arq_face <- st_make_valid(arq_face)
+      st_write(arq_face, out_gpkg, driver = 'GPKG', append = FALSE)
+    }
+  }
+}
+```
+
+# Baixar CNEFE
+
+Agora iremos baixar, processar e filtrar os dados do Cadastro Nacional de Endereços para Fins Estatísticos (CNEFE), referentes ao Censo Demográfico de 2022 do IBGE. O processo é otimizado para lidar com arquivos muito grandes, baixando os dados por estado, extraindo apenas as informações essenciais e, por fim, consolidando uma lista de setores censitários.
+
+### Etapa 1: Definição de Variáveis
+
+Define o ano do Censo (2022) e cria uma estrutura de diretórios para organizar os arquivos que serão baixados e processados:
+
+```{r 'pastas_cnefe'}
+# Estrutura de pastas e arquivos
+pasta_base    <- "Dados/dados_brutos/faces_logradouros/"
+pasta_cnefe   <- sprintf('%s/CNEFE/', pasta_base)
+pasta_c_zips  <- sprintf('%s/00_ZIPS', pasta_cnefe)
+pasta_c_csvs  <- sprintf('%s/01_CSVS', pasta_cnefe)
+pasta_c_csv_s <- sprintf('%s/02_RDS_SHORT', pasta_cnefe)
+dir.create(pasta_c_zips, recursive = TRUE, showWarnings = FALSE)
+dir.create(pasta_c_csvs, recursive = TRUE, showWarnings = FALSE)
+dir.create(pasta_c_csv_s, recursive = TRUE, showWarnings = FALSE)
+```
+
+### Etapa 2: Download e Descompactação dos Arquivos do CNEFE
+
+Esta é a parte central do script, executada em um loop para cada estado. Para cada UF, o script executa as seguintes ações: 
+
+1. Verificação de Existência: Primeiro, ele verifica se o arquivo .zip do estado já foi . .baixado na pasta 00_ZIPS. Se o arquivo já existe, ele pula para a próxima etapa. 
+2. Download: Se o arquivo não existe, ele constrói a URL de download no site do IBGE e baixa o arquivo .zip. 
+3. Verificação de Integridade: Após o download, ele compara o tamanho do arquivo baixado com o tamanho esperado (informado pelo servidor). Se os tamanhos forem diferentes, o script assume que houve um erro, registra o nome do arquivo em um log de erros (erros_download_arquivos.csv) e apaga o arquivo corrompido. 
+4. Descompactação: Após garantir que o .zip está correto, ele verifica se o conteúdo já foi descompactado na pasta 01_CSVS. Se não foi, ele descompacta o arquivo. 
+
+```{r}
+# Baixar arquivos CNEFE por UF
+# ------------------------------------------------------------------------------
+
+# Puxar arquivos .zip do site do IBGE
+base_url <- 'https://ftp.ibge.gov.br/Cadastro_Nacional_de_Enderecos_para_Fins_Estatisticos/Censo_Demografico_2022/Arquivos_CNEFE/CSV/UF'
+
+
+# Crie um vetor nomeado para busca rápida de UF por código.
+# Isso é mais eficiente do que filtrar o dataframe a cada iteração do loop.
+uf_lookup <- setNames(ufs$UF, ufs$cod_uf)
+
+# Puxar as bases de dados
+for (cod_uf in ufs$cod_uf) {
+  uf <- uf_lookup[[cod_uf]]
+  print(sprintf('%s - %s', cod_uf, uf))
+
+  # Baixar somente se arquivo ainda não existir na pasta
+  zip_file <- sprintf('%s/%s_%s.zip', pasta_c_zips, cod_uf, uf)
+
+  if (!file.exists(zip_file)) {
+    url <- sprintf('%s/%s_%s.zip', base_url, cod_uf, uf)
+
+    # Puxar tamanho do arquivo de download
+    response <- httr::HEAD(url)
+    download_size <- httr::headers(response)[["Content-Length"]]
+
+    result <- try({ download.file(url, zip_file)} , silent = FALSE)
+
+    # Comparar tamanhos previsto x efetivamente baixado - se forem diferentes,
+    # registrar em um arquivo de log
+    if (file.size(zip_file) != download_size) {
+      download_error <- data.frame(erro_download = cod_uf, tipo = 'cnefe (zip)')
+      out_file <- sprintf('%s/erros_download_arquivos.csv', pasta_cnefe)
+      if (file.exists(out_file)) {
+        write_delim(download_error, out_file, delim = ';', append = TRUE)
+      } else {
+        write_delim(download_error, out_file, delim = ';', append = FALSE)
+      }
+      # Remover arquivo com erro
+      file.remove(zip_file)
+    }
+
+  }
+
+
+  # Se arquivo ainda não tiver sido descompactado, descompactar
+  csv_file <- sprintf('%s/%s_%s.csv', pasta_c_csvs, cod_uf, uf)
+  if (!file.exists(csv_file)) {
+      unzip(zipfile = zip_file, exdir = pasta_c_csvs)
+    }
+}
+
+```
+
+### Redução e Limpeza dos Dados: 
+
+Depois que todos os arquivos foram baixados e descompactados, o script processa cada .csv para torná-lo mais leve e útil.
+
+1. Loop por Arquivo CSV: O script itera sobre cada arquivo .csv na pasta 01_CSVS. 
+2. Verificação: Ele checa se uma versão reduzida (\_short.csv) já existe na pasta 02_CSVS_SHORT. Se sim, pula o processamento. 
+3. Leitura e Seleção de Colunas: Se não existe, ele lê o arquivo .csv original (que é muito grande). Durante a leitura, ele já faz um filtro importante: seleciona apenas as colunas de interesse (como código do setor, tipo e nome do logradouro, número, coordenadas, CEP, etc.) e as renomeia para nomes mais práticos. 
+4. Limpeza dos Dados: Com os dados carregados, ele realiza duas operações de limpeza: remove espaços em branco no final dos textos e substitui valores vazios ('') por NA (o indicador de dado ausente no R). 
+5. Gravação do Arquivo Reduzido: O script salva esse dataframe menor e mais limpo como um novo arquivo \RDS_short.csv na pasta 02_RDS_SHORT. 
+6. Otimização de Espaço: Para economizar espaço em disco e memória RAM, o script apaga o arquivo .csv original e grande da pasta 01_CSVS e força a limpeza da memória (gc(T)). 
+
+```{r}
+# Filtrar somente CNEFE de municípios de interesse
+# ------------------------------------------------------------------------------
+
+# --- Configuração do Processamento Paralelo ---
+
+plan(multisession, workers = 2)
+
+# --- Função para Processar um Único Arquivo CNEFE ---
+processar_cnefe_csv <- function(caminho_csv) {
+  
+  message(paste("Processando:", basename(caminho_csv)))
+  
+  # Definir nome do arquivo de saída (.RDS)
+  out_arq <- gsub("\\.csv$", "_short.RDS", basename(caminho_csv))
+  out_path <- file.path(pasta_c_csv_s, out_arq)
+  
+  # Pular se o arquivo já foi processado
+  if (file.exists(out_path)) {
+    message(paste("Arquivo já existe:", basename(out_path), ". Pulando."))
+    return(NULL)
+  }
+  
+  # Definição das colunas de interesse e seus novos nomes
+  colunas_interesse <- c(
+    ID = "COD_UNICO_ENDERECO", COD_MUN = "COD_MUNICIPIO", COD_SETOR = "COD_SETOR",
+    LGR_TIPO = "NOM_TIPO_SEGLOGR", LGR_TITULO = "NOM_TITULO_SEGLOGR", LGR_NOME = "NOM_SEGLOGR",
+    LGR_NUM = "NUM_ENDERECO", LGR_NUM_MOD = "DSC_MODIFICADOR", LATITUDE = "LATITUDE",
+    LONGITUDE = "LONGITUDE", NV_GEO_COORD = "NV_GEO_COORD", COD_ESPECIE = "COD_ESPECIE",
+    DSC_ESTAB = "DSC_ESTABELECIMENTO", COD_ESTAB = "COD_INDICADOR_ESTAB_ENDERECO",
+    COD_TIPO = "COD_TIPO_ESPECI", NUM_QUADRA = "NUM_QUADRA", NUM_FACE = "NUM_FACE", CEP = "CEP"
+  )
+  
+  # 1. Leitura rápida com data.table::fread
+  # Primeiro, selecionamos as colunas pelos nomes originais e forçamos todas a serem do tipo 'character'.
+  # O argumento 'select' recebe os NOMES das colunas no arquivo original (os valores do nosso vetor).
+  # O argumento 'colClasses' garante que todas sejam lidas como texto.
+  cnefe_dt <- fread(caminho_csv, sep = ';', select = unname(colunas_interesse), colClasses = "character")
+  
+  # Após a leitura, renomeamos as colunas para os novos nomes desejados.
+  # 'setnames' é uma função do data.table que renomeia por referência, sendo muito rápida.
+  setnames(cnefe_dt, old = unname(colunas_interesse), new = names(colunas_interesse))
+  
+  # 2. Limpeza eficiente com data.table (modificação por referência)
+  # Itera por todas as colunas
+  for (col in names(cnefe_dt)) {
+    # Remove espaços e substitui strings vazias por NA
+    set(cnefe_dt, j = col, value = str_trim(cnefe_dt[[col]], side = 'right'))
+    set(cnefe_dt, i = which(cnefe_dt[[col]] == ""), j = col, value = NA_character_)
+  }
+  
+  # Gravar resultados no formato RDS (mais rápido para ler/escrever em R)
+  saveRDS(cnefe_dt, out_path)
+  
+  # Limpar o arquivo CSV original para economizar espaço
+  file.remove(caminho_csv)
+  
+  message(paste("Concluído e salvo:", basename(out_path)))
+  return(out_path)
+}
+
+# --- Execução Paralela ---
+arqs_csv <- list.files(pasta_c_csvs, pattern = '^[0-9]{2}_[A-Z]{2}\\.csv$', full.names = TRUE, recursive = FALSE)
+resultados_cnefe <- future_lapply(arqs_csv, processar_cnefe_csv, future.seed = TRUE)
+
+message("Processamento de todos os arquivos CNEFE finalizado.")
+print(unlist(resultados_cnefe))
+```
+
+### Consolidação da Lista de Setores Censitários 
+
+Na etapa final, o objetivo é criar uma lista única de todos os setores censitários presentes nos municípios de interesse.
+
+1. Leitura dos Arquivos Reduzidos: O script lê todos os arquivos \_short.csv da pasta 02_CSVS_SHORT. 
+2. Seleção e Consolidação: De cada arquivo, ele extrai apenas a coluna COD_SETOR e une todas em um único dataframe. 
+3. Criação da Lista Final: Ele remove os códigos de setor duplicados (distinct()) e ordena a lista. 
+4. Gravação do Resultado: Por fim, ele salva essa lista consolidada e única de setores censitários em um arquivo final chamado georedus_setores_censitarios_2022.RDS.
+
+
+```{r}
+# Gerar listagem de setores censitários por município
+
+# Abrir todos os arquivos de CNEFE por município em um único dataframe
+arquivos_rds <- list.files(pasta_c_csv_s, pattern = '\\.RDS$', full.names = TRUE, recursive = FALSE)
+
+# Abordagem com data.table: mais rápida e eficiente em memória.
+# 1. `lapply` lê cada RDS e seleciona a coluna `COD_SETOR`, criando uma lista de data.tables.
+# 2. `rbindlist` combina todos os data.tables da lista em um só.
+cnefe <- rbindlist(lapply(arquivos_rds, function(f) readRDS(f)[, .(COD_SETOR)]))
+
+cnefe <- cnefe %>% distinct() %>% arrange(COD_SETOR)
+head(cnefe)
+
+# Gravar listagem de setores censitários dos municípios selecionados
+out_RDS <- sprintf('%s/georedus_setores_censitarios_%s.RDS', pasta_base, "2022")
+saveRDS(cnefe, out_RDS)
+
+```
+
+### Verificando se todos os municípios estão na amostra
+```{r}
+# Quantos municípios temos?
+# distinct: removed 440,856 rows (99%), 5,570 rows remaining
+setores <- readRDS(out_RDS)
+setores <- setores %>% arrange(COD_SETOR) %>% distinct()
+setores %>% mutate(CD_MUN = str_sub(COD_SETOR, 1, 7)) %>% select(CD_MUN) %>% distinct()
+
+```

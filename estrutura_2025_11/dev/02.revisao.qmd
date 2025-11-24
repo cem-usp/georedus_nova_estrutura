@@ -1,0 +1,234 @@
+---
+title: "02.revisao-censo2022"
+format: html
+editor: visual
+author: leticia-sbj
+---
+
+## Título
+------------------------------------------------------------------------
+versão compilada do arquivos 02.03, 02.04, 02.06 quando houver, versão v2
+
+::: callout-note
+O script de revisão **02.revisao-censo2022.R** foi criado para gerar novamente o dataframe ref. ao censo 2022 que estava disponível na plataforma georedus em 10/out/2025. 
+Essa nova versão foi chamada de **01** e a anterior chamada de **00**. Ambas contêm dados absolutos do censo.
+Ao gerar o df comparativo final com as variáveis de ambas as versões, foi adicionado o prefixo da versão nos nomes das colunas.
+
+A comparação entre os dados relativos não foi completada por ausência dos scripts que os geraram. _(confirmar informação)_
+:::
+
+### 02.revisao-censo2022
+1. Comparação entre arquivos censo_2022_abs.csv e censo_2022_rel.csv gerados antes e depois da correção do script de 14out25
+
+#### Setup
+```{r}
+library('dplyr')
+library('tidyverse')
+library('readr')
+library('janitor')
+
+# Estrutura de pastas
+setwd('./dados_tratados/Base_GtsRegionais/Arquivos_CENSO')
+pasta_revisao <- sprintf('%s/revisao', pasta_uni_out)
+dir.create('./revisao', recursive = TRUE, showWarnings = FALSE)
+```
+
+Obs.: retomada a organização da pasta ''./georedus/data' nas subpastas
+- dados_tratados (antes em ./georedus/out/...)
+- dados_brutos
+
+#### Indexador dos dados - IBGE
+Setores censitários. Colunas com prefixo 1_
+```{r}
+# -----------------------------------------------------------
+# Arquivo base - IBGE - Indexador dos dados
+# -----------------------------------------------------------
+# usado como comparação para garantir que o número de linhas esteja correto 
+    # salvo anteriormente como var arq
+
+ibge <- read_delim('./revisao/IBGE-Agregados_por_setores_basico_BR_20250417.csv',
+                   delim = ";",
+                   col_types = cols(.default = "c"),
+                   ) %>%
+        arrange(.[[1]])
+
+# Inserir prefixo
+names(ibge) <- paste0("1_", names(ibge))
+
+# Exportar (dispensável)
+write.csv(ibge, "revisao/1_IBGE-Agregados_por_setores_basico_BR_20250417.csv", row.names = FALSE)
+
+# Renomear variável
+ibge_1 <- ibge
+```
+
+#### Transformação dos Dados Absolutos  - Censo 2022
+Inputs
+1. versão 00: db-censo_2022_abs.csv
+2. versão 01: censo_2022.csv
+
+```{r}
+# Ler arquivos COM padronização de colunas
+antes <- read_delim('./revisao/db-censo_2022_abs.csv',
+                    delim = ",",
+                    col_types = cols(.default = "c"),
+                  ) %>%
+          arrange(.[[1]])
+
+depois <- read_delim('./revisao/censo2022.csv',
+                    delim = ",",
+                    col_types = cols(.default = "c"),
+                    ) %>%
+          arrange(.[[1]])
+
+# Diferenciar inserindo prefixo no nome de todas as colunas
+names(antes) <- paste0("00_", names(antes))
+names(depois) <- paste0("01_", names(depois))
+
+# Salvar csv com prefixos (dispensável)
+write.csv(antes, "./revisao/00_censo2022_abs.csv", row.names = FALSE)
+write.csv(depois, "./revisao/01_censo2022_abs.csv", row.names = FALSE)
+
+# Renomear variáveis
+antes00 <- antes
+depois01 <- depois
+```
+
+#### Transformação dos Dados Relativos  - Censo 2022
+
+```{markdown}
+# Ler arquivos
+antesr <- read_delim('./revisao/db-censo_2022_rel.csv',
+                   delim = ",",
+                   col_types = cols(.default = "c")
+                   ) %>%
+          arrange(.[[1]])
+
+# depoisr <- read_delim('./revisao/censo2022_rel.csv',delim = ",", col_types = cols(.default = "c"))
+
+# Diferenciar colunas inserindo prefixo no nome de todas as colunas
+names(antesr) <- paste0("0R_", names(antesr))
+# names(depoisr) <- paste0("1R_", names(depoisr))
+
+# Salvar csv com prefixos
+write.csv(antesr, "./revisao/0R_censo2022_rel.csv", row.names = FALSE)
+# write.csv(depoisr, "./revisao/1R_censo2022_rel.csv", row.names = FALSE)
+
+# Renomear variáveis
+antes0R <- antesr
+# depois0R <- depoisr
+
+# Remover var anteriores
+# rm(antes, antesr, depois, ibge)
+# rm(depoisr)
+```
+
+#### Gerar dataframe comparativo - Censo 2022 - Brasil
+Inclui todas as colunas e linhas
+```{r}
+# -----------------------------------------------------------
+# Dataframe COMPARATIVO- CENSO 2022 - Dados Absolutos e Relativos
+# >>> falta gerar novo arquivo base dados relativos E incluír df no código abaixo
+# -----------------------------------------------------------
+
+# Listar colunas que contêm "setor" em cada data frame
+cols_antes  <- grep("setor", names(antes00),  value = TRUE, ignore.case = TRUE)
+cols_antesr <- grep("setor", names(antes0R), value = TRUE, ignore.case = TRUE)
+cols_depois <- grep("setor", names(depois01), value = TRUE, ignore.case = TRUE)
+cols_ibge   <- grep("setor", names(ibge_1),   value = TRUE, ignore.case = TRUE)
+
+# Mostrar resultados
+list(
+    antes00  = cols_antes,
+    antes0R  = cols_antesr,
+    depois01 = cols_depois,
+    ibge_1   = cols_ibge
+    )
+
+# Renomear colunas
+names(antes00) <- gsub("cod", "cd", names(antes00), ignore.case = FALSE)
+names(antes0R) <- gsub("cod", "cd", names(antes0R), ignore.case = FALSE)
+names(depois01) <- gsub("cod", "cd", names(depois01), ignore.case = FALSE)
+names(ibge_1) <- gsub("CD_SETOR", "cd_setor", names(ibge_1), ignore.case = FALSE)
+
+# Detectar colunas que contêm "cd_setor"
+col_ibge   <- grep("cd_setor", names(ibge_1),   value = TRUE, ignore.case = TRUE)
+col_antes  <- grep("cd_setor", names(antes00),  value = TRUE, ignore.case = TRUE)
+col_depois <- grep("cd_setor", names(depois01), value = TRUE, ignore.case = TRUE)
+col_antesr <- grep("cd_setor", names(antes0R),  value = TRUE, ignore.case = TRUE)
+
+# Juntar os data frames e ordenar pela coluna de referência
+rev_censo2022 <- ibge_1 %>%
+  left_join(antes00,  by = setNames(col_antes,  col_ibge)) %>%
+  left_join(depois01, by = setNames(col_depois, col_ibge)) %>%
+  left_join(antes0R,  by = setNames(col_antesr, col_ibge)) %>%
+  arrange(across(all_of(col_ibge)))
+
+# Ver resultado
+glimpse(rev_censo2022)
+
+#Exportar lista de variáveis
+todas_colunas <- names(rev_censo2022)
+write.csv(todas_colunas, "./revisao/rev_censo2022_colunas.csv", row.names = FALSE)
+
+# Remover data frames
+rm(antes00, antes0R, depois01, ibge_1)
+
+```
+#### Gerar dataframe comparativo - Apenas Variáveis de interesse
+Diminui-se a quantidade de colunas para otimizar a análise
+
+```{r}
+# Selecionar colunas de interesse #domicilios
+interesse <- rev_censo2022 %>%
+  select(contains(c("dom", "municipio", "1_v")),
+         c("1_cd_setor",
+           "1_CD_UF",
+           "1_NM_UF",
+           "1_CD_MUN",
+           "1_NM_MUN")
+         )
+
+# Exportar resultado
+write.csv(interesse, "./revisao/rev_censo2022_teste.csv", row.names = FALSE)
+```
+
+##### Gerar dataframe comparativo - Censo 2022 - Município Palmas
+----> seleciona somente as linhas ref. ao município de interesse
+```{r}
+# Filtrar dados do município de interesse
+palmas <- 1721000
+municipio <- "palmas"
+
+mun_interesse <- subset(rev_censo2022, grepl('^1721000', `1_cd_setor`))
+
+# Nome do arquivo com sufixo do município
+out_file <- sprintf("./revisao/rev_censo2022_%s.csv", municipio)
+
+# Exportar resultado
+write.csv(mun_interesse, out_file, row.names = FALSE)
+```
+##### Gerar dataframe comparativo - Censo 2022 - UF Tocantins
+----> seleciona somente as linhas ref. ao estado de interesse
+
+```{r}
+uf <- 17
+UF <- "tocantins"
+
+uf_interesse <- subset(rev_censo2022, 
+                       grepl('^17', 
+                              `1_cd_setor`)
+                       )
+
+out_file <- sprintf("./revisao/rev_censo2022_%s.csv", UF)
+write.csv(uf_interesse, out_file, row.names = FALSE)
+
+# ---> colunas de interesse X UF de interesse
+uf_interesse <- subset(interesse, 
+                       grepl('^17', 
+                             `1_cd_setor`)
+)
+
+out_file <- sprintf("./revisao/rev_censo2022_teste_%s.csv", UF)
+write.csv(uf_interesse, out_file, row.names = FALSE)
+```

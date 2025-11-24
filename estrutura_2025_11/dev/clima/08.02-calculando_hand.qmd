@@ -1,0 +1,427 @@
+---
+title: "08.02 - Análise de suscetibilidade a alagamentos e inundações"
+date: "2025-10-20"
+author: "GeoReDUS - Luiz C. Soares"
+format: html 
+output: html_document 
+runtime: shiny
+---
+
+Este documento detalha o processo de download, processamento e visualização de dados do modelo *Height Above the Nearest Drainage* (HAND) para uso na platagorma GeoReDUS, através de múltiplos municípios brasileiros, e sua aplicação para a análise de suscetibilidade a inundações e alagamentos para cada localidade.
+
+# Introdução
+
+# Height Above the Nearest Drainage (HAND)
+
+O modelo "Height Above the Nearest Drainage" (Altura Acima da Drenagem Mais Próxima) foi desenvolvido pelas equipes do "Instituto Nacional de Pesquisas Espaciais" (INPE) e pelo "Instituto Nacional de Pesquisas da Amazônia" (INPA) @rennoHANDNewTerrain2008. A partir de informações extraídas de um modelo digital do terreno (DTM) e da rede de drenagem (direção de fluxo, área de constribuição) da bacia hidrográfica de uma região, é calculada a diferença de altura entre cada unidade de referência e o talvegue (que aponta o nível "normal" de escoamento das águas).
+
+Com essa informação, é possível produzir um mapa de suscetibilidade a inundações, determinando um limiar máximo esperado de aumento do nível da água para uma região, e identificando quais áreas estariam mais suscetíveis caso o nível das águas aumentasse para aquele patamar. O mapa de suscetibilidades resultante pode ser usado como subsídio para a produção de mapas de risco, que levam em conta também as informações relacionadas à vulnerabilidade por fatores sociais e de infraestrutura.
+
+## Configuração Inicial
+
+### Importando Bibliotecas
+
+O primeiro passo consiste em importar todas as bibliotecas Python que serão utilizadas no processo. Elas incluem ferramentas para manipulação de dados geoespaciais (`rioxarray`, `geopandas`, `rasterio`), cálculo de modelos hidrológicos (`pysheds`), e operações com o sistema de arquivos (`os`, `shutil`).
+
+```{python, imporando_bibliotecas}
+#Instalando versões corretas dos pacotes requisitos para pysheds
+#!pip install "numba>=0.58.1" --break-system-packages
+#!pip install "numpy<=1.22" --break-system-packages
+
+
+#Importando as bibliotecas necessárias
+import rioxarray as rxr
+import xarray as xr
+
+#Trazendo o pacote pysheds
+import pysheds
+from pysheds.grid import Grid
+
+#Pacote geopandas
+import geopandas as gpd
+
+#Importando funções de shapely
+from shapely.geometry import mapping, box
+
+#Pacote rasterio
+import rasterio
+
+import os 
+
+#Importando geobr
+
+
+import geobr
+
+#Pacote shutil
+import shutil
+
+from rasterio.merge import merge
+import glob
+
+
+
+import matplotlib.pyplot as plt
+
+
+
+
+import numpy as np
+```
+
+
+## Seleção de Bacias
+
+Os dados foram separados por ottobacia de nível 3. O processamento por bacia, ao invés de por município,foi escolhido para garantir que o cálculo do HAND considere corretamente as informações de fluxo de drenagem, mesmo em bacias compartilhadas entre municípios. Os dados da distribuição geográfica das bacias estão disponíveis no site da ANA: https://metadados.snirh.gov.br/geonetwork/srv/api/records/b228d007-6d68-46e5-b30d-a1e191b2b21f
+
+O código a seguir carrega o arquivo com os polígonos das bacias, obtém o contorno do território brasileiro e realiza uma interseção espacial para selecionar apenas as bacias que se encontram dentro do Brasil. O resultado é salvo em um novo arquivo para uso nas etapas seguintes.
+
+```{python, bacias_brasil}
+#Subindo shapefile das bacias de nível 3
+
+bacias3 = gpd.read_file("/home/labcem/Documentos/R/georedus/dev/clima/dados_brutos/ottobacias/geoft_bho_ach_otto_nivel_03.gpkg")
+
+#Seleciona as bacias que fazem parte do território brasileiro
+#Importando shapefile do território brasileiro com geobr
+
+brasil = geobr.read_country(year = 2020)
+
+#Seleciona os polígonos de bacias3 com intesecção com "brasil"
+bacias_brasil = bacias3[bacias3.intersects(brasil.geometry.iloc[0])]
+
+#bacias_brasil.plot()
+
+#Exporta bacias_brasil como shapefile
+bacias_brasil.to_file("/home/labcem/Documentos/R/georedus/dev/clima/dados_tratados/bacias_brasil/bacias_brasil.shp")
+```
+
+## Modelo Digital de Terreno: ANADEM
+
+A presente análise utiliza os dados do Modelo Digital de Terreno "ANADEM, desenvolvido pelo Instituto de Pesquisas Hidráulicas (IPH) da UFRGS em parceria com a Agência Nacional de Águas e Saneamento Básico (ANA). O ANADEM remove o viés causado pela vegetação no modelo digital de elevação Copernicus GLO-30. Os dados do ANADEM estão disponíveis para download em: https://metadados.snirh.gov.br/geonetwork/srv/api/records/93664c15-1ff8-4e87-bbed-2bb69d321309
+
+### Preparando os Arquivos DEM
+
+Antes de iniciar o processamento, o script aponta para a pasta onde os arquivos do ANADEM foram salvos e cria uma lista com o caminho de todos os arquivos de imagem `.tif` contidos nela.
+
+```{python subindo_dem}
+#Determinando o endereço do arquivo dem:
+
+dem_folder = "/home/labcem/Documentos/R/georedus/dev/clima/dados_brutos/anadem"
+
+#Listando todos os arquivos dentro da pasta "dem_folder"
+
+dem_files = [os.path.join(dem_folder, file) for file in os.listdir(dem_folder) if file.endswith(".tif")]
+```
+
+## Processamento dos Dados
+
+O cálculo do HAND será realizado em três etapas principais:
+
+1.  **Recorte:** Cada arquivo DEM (que cobre uma grande área) será recortado pelos limites de cada bacia hidrográfica que o intercepta.
+2.  **Junção:** Como uma bacia pode se estender por múltiplos arquivos DEM, os recortes da etapa anterior serão agrupados por bacia e unidos (mosaicados) para formar um DEM completo para cada bacia.
+3.  **Cálculo do HAND:** Com os DEMs completos por bacia, o modelo HAND será calculado para cada uma delas.
+
+### Etapa 1: Recorte dos DEMs por Bacia
+
+Este bloco de código itera sobre cada arquivo DEM do ANADEM. Para cada um, ele identifica quais polígonos de bacia se sobrepõem à sua área e, em seguida, recorta o DEM usando a geometria de cada uma dessas bacias. Cada pedaço recortado é salvo como um novo arquivo, nomeado com o ID da bacia e o nome do DEM original. Isso garante que tenhamos todos os pedaços de DEM correspondentes a cada bacia, mesmo que elas cruzem as fronteiras dos arquivos DEM originais.
+
+```{python recorte_bacias}
+# --- ETAPA 1: RECORTAR CADA DEM POR CADA BACIA ---
+
+# Diretório de saída para os rasters recortados individuais
+cropped_output_dir = "/mnt/708AC92B8AC8EEA2/R/anadem_bacias"
+os.makedirs(cropped_output_dir, exist_ok=True)
+
+print("--- Iniciando Etapa 1: Recortando DEMs por bacia ---")
+
+# Itera sobre cada arquivo DEM
+for dem_file in dem_files:
+    print(f"\nProcessando DEM: {os.path.basename(dem_file)}")
+    dem_name = os.path.splitext(os.path.basename(dem_file))[0]
+    
+    # Abre o arquivo DEM uma vez
+    with rxr.open_rasterio(dem_file) as dem_raster:
+        # --- OTIMIZAÇÃO: Filtra as bacias que interceptam o DEM atual ---
+        # Garante que o GeoDataFrame das bacias esteja no mesmo CRS do raster
+        bacias_reprojetadas = bacias_brasil.to_crs(dem_raster.rio.crs)
+        
+        # Cria um polígono a partir dos limites (bounds) do raster
+        raster_bounds_gdf = gpd.GeoDataFrame(geometry=[box(*dem_raster.rio.bounds())], crs=dem_raster.rio.crs)
+        
+        # Filtra as bacias que interceptam a área do raster
+        bacias_no_dem = gpd.sjoin(bacias_reprojetadas, raster_bounds_gdf, how="inner", predicate="intersects")
+        
+        # Itera APENAS sobre as bacias que interceptam o DEM
+        for index, bacia in bacias_no_dem.iterrows():
+            # Use o índice da bacia como um ID único
+            bacia_id = index
+            
+            # Define o nome do arquivo de saída para o recorte
+            output_filename = f"bacia_{bacia_id}_from_{dem_name}.tif"
+            output_path = os.path.join(cropped_output_dir, output_filename)
+
+            # Pula se o arquivo já foi processado
+            if os.path.exists(output_path):
+                print(f"  - Pulando Bacia ID {bacia_id} (já existe)")
+                continue
+
+            try:
+                # Recorta o raster usando a geometria da bacia
+                clipped_raster = dem_raster.rio.clip([bacia.geometry], bacias_brasil.crs, drop=True)
+                
+                # Salva o raster recortado
+                clipped_raster.rio.to_raster(output_path)
+                print(f"  - Bacia ID {bacia_id} recortada e salva.")
+            except Exception as e:
+                print(f"  - Erro ao recortar Bacia ID {bacia_id}: {e}")
+
+print("\n--- Etapa 1 Concluída ---")
+```
+
+```{python}
+# Plotar bacias_reprojetadas com o número do índice acima de cada bacia
+fig, ax = plt.subplots(1, 1, figsize=(10, 10))
+bacias_reprojetadas.plot(ax=ax, cmap='viridis', edgecolor='black', alpha=0.7)
+
+# Adicionar o número do índice acima de cada bacia
+for idx, row in bacias_reprojetadas.iterrows():
+    # Obter o centroide do polígono para posicionar o texto
+    centroid = row.geometry.centroid
+    ax.text(centroid.x, centroid.y, str(idx), fontsize=8, ha='center', va='bottom')
+
+ax.set_title('Bacias Reprojetadas com ID de Índice')
+plt.xlabel('Longitude')
+plt.ylabel('Latitude')
+plt.show()
+
+```
+### Etapa 2: Junção dos Recortes por Bacia
+
+Após a etapa de recorte, esta seção do código agrupa os pedaços de DEM por bacia. Ele percorre a lista de bacias, encontra todos os arquivos recortados correspondentes a cada uma e os une em um único raster. O resultado é um arquivo DEM completo e contínuo para cada bacia hidrográfica, salvo em um novo diretório e pronto para o cálculo do HAND.
+
+```{python juncao_bacias}
+# --- ETAPA 2: JUNTAR OS RECORTES POR BACIA ---
+
+# Diretório de saída para os rasters finais mesclados por bacia
+merged_output_dir = "/mnt/708AC92B8AC8EEA2/R/anadem_bacias_merged"
+os.makedirs(merged_output_dir, exist_ok=True)
+
+print("\n--- Iniciando Etapa 2: Juntando recortes por bacia ---")
+
+# Itera sobre cada bacia novamente para agrupar os arquivos
+for index, bacia in bacias_brasil.iterrows():
+    bacia_id = index
+    print(f"Processando junção para Bacia ID: {bacia_id}")
+
+    # Define o caminho do arquivo final e verifica se ele já existe
+    final_bacia_path = os.path.join(merged_output_dir, f"bacia_{bacia_id}_completa.tif")
+    if os.path.exists(final_bacia_path):
+        print(f"  - Pulando, arquivo já existe: {final_bacia_path}")
+        continue
+    
+    # Encontra todos os arquivos recortados para esta bacia
+    files_to_merge = glob.glob(os.path.join(cropped_output_dir, f"bacia_{bacia_id}_from_*.tif"))
+    
+    if files_to_merge:
+        # Abre os arquivos para realizar a junção
+        src_files_to_mosaic = [rasterio.open(fp) for fp in files_to_merge]
+        mosaic, out_trans = merge(src_files_to_mosaic)
+        
+        # Copia os metadados e atualiza para o arquivo de saída
+        out_meta = src_files_to_mosaic[0].meta.copy()
+        out_meta.update({"driver": "GTiff", "height": mosaic.shape[1], "width": mosaic.shape[2], "transform": out_trans})
+        
+        # Salva o raster final da bacia
+        with rasterio.open(final_bacia_path, "w", **out_meta) as dest:
+            dest.write(mosaic)
+            
+        # Fecha todos os arquivos abertos
+        for src in src_files_to_mosaic:
+            src.close()
+        print(f"  - Junção concluída. Salvo em: {final_bacia_path}")
+    else:
+        print(f"  - Nenhum arquivo encontrado para a Bacia ID: {bacia_id}")
+
+print("\n--- Processo Finalizado ---")
+
+```
+
+## Cálculo do HAND com PySheds
+
+Com os Modelos Digitais de Elevação preparados para cada bacia, a próxima etapa é calcular o HAND. Para isso, utilizamos a biblioteca `pysheds`.
+
+### Teste de Processamento
+
+O bloco a seguir demonstra o fluxo de trabalho do `pysheds` em um único arquivo de bacia como teste. Ele carrega o DEM, preenche áreas planas para garantir o fluxo contínuo da água (`resolve_flats`), calcula a direção do fluxo (`flowdir`), o acúmulo de fluxo (`accumulation`) e, finalmente, o próprio HAND (`compute_hand`).
+
+```{python}
+#Cortar raster de "/home/labcem/Documentos/R/georedus/dev/clima/dados_brutos/anadem/anadem_v1_22M.tif" para o quadrado ao redor de "/mnt/708AC92B8AC8EEA2/R/anadem_bacias_merged/bacia_1_completa.tif"
+
+original_dem_path = "/home/labcem/Documentos/R/georedus/dev/clima/dados_brutos/anadem/anadem_v1_22M.tif"
+
+# Caminho para o DEM da bacia que servirá de referência para o recorte
+bacia_dem_path = "/mnt/708AC92B8AC8EEA2/R/anadem_bacias_merged/bacia_0_completa.tif"
+
+print(f"Recortando {original_dem_path} usando os limites de {bacia_dem_path}...")
+
+# Abrir o DEM da bacia para obter seus limites
+with rxr.open_rasterio(bacia_dem_path) as bacia_raster:
+    # Obter os limites (bounds) do raster da bacia
+    bacia_bounds = bacia_raster.rio.bounds()
+    
+    # Criar um polígono a partir dos limites para usar no recorte
+    clip_geometry = [box(*bacia_bounds)]
+    
+#Corta bacia de original_dem_path usando clip_geometry
+clipped_dem = rxr.open_rasterio(original_dem_path).rio.clip(clip_geometry, bacia_raster.rio.crs)
+
+#Plota clliped_dem
+clipped_dem.plot()
+
+#Salva clipped_dem como raster
+clipped_dem.rio.to_raster("/mnt/708AC92B8AC8EEA2/R/anadem_bacias_merged/bacia_1_completa.tif")
+```
+
+```{python}
+#Selecionar o arquivo na pasta "anadem_bacias_merged"
+#bacia_path = "/mnt/708AC92B8AC8EEA2/R/anadem_bacias_merged/bacia_1_completa.tif"
+
+bacia_path = "/mnt/708AC92B8AC8EEA2/R/anadem_bacias_merged/bacia_1_completa.tif"
+
+# Cria grid com raster
+grid = Grid.from_raster(bacia_path) 
+dem = grid.read_raster(bacia_path) 
+# Set any negative DEM values to 0, which is a more standard practice
+#dem[dem < 0] = np.nanmax(dem)
+print("Dem carregada")
+
+# Computa a direção do fluxo de drenagem (LDD)
+# Resolve flats to ensure continuous flow paths
+inflated_dem = grid.resolve_flats(dem, data_name='inflated_dem')
+fdir = grid.flowdir(inflated_dem, data_name='fdir')
+print("Direção do fluxo de drenagem calculada")
+
+# Computa Acúmulo de Drenagem (ACC)
+acc = grid.accumulation(fdir, nodata_out=np.int32(-1))
+print("Acúmulo de Drenagem calculado")
+
+
+# Computa o HAND.
+# The third argument should be the `acc` array itself.
+# The drainage network is defined by the `drainage_mask` keyword argument.
+hand = grid.compute_hand(fdir, inflated_dem, acc, drainage_mask=(acc > 200))
+print("HAND calculado")
+```
+
+
+```{python}
+#Visualizando características da bacia:
+print(f"Valor mínimo do DEM: {np.nanmin(dem)}")
+print(f"Valor máximo do DEM: {np.nanmax(dem)}")
+print(f"Valor mínimo do I-DEM: {np.nanmin(inflated_dem)}")
+print(f"Valor máximo do I-DEM: {np.nanmax(inflated_dem)}")
+print(f"Valor mínimo do FDIR: {np.nanmin(fdir)}")
+print(f"Valor máximo do FDIR: {np.nanmax(fdir)}")
+print(f"Valor mínimo do ACC: {np.nanmin(acc)}")
+print(f"Valor máximo do ACC: {np.nanmax(acc)}")
+print(f"Valor máximo do HAND: {np.nanmax(hand)}")
+print(f"Valor mínimo do HAND: {np.nanmin(hand)}")
+```
+
+```{python}
+
+# Criar uma visualização do HAND dentro da bacia
+
+# Plotar o raster HAND
+fig, ax = plt.subplots()
+
+# Usar imshow para exibir o array 2D. 'cmap' especifica o mapa de cores.
+# 'viridis' é uma boa escolha padrão.
+im = ax.imshow(acc, cmap='viridis')
+
+# Adicionar um título ao gráfico
+ax.set_title('HAND (Height Above Nearest Drainage)')
+
+# Adicionar uma barra de cores para a legenda
+cbar = fig.colorbar(im, ax=ax)
+cbar.set_label('Altura acima da drenagem (metros)')
+
+# Exibir o gráfico
+plt.show()
+```
+
+```{python}
+# Salvar o raster HAND
+output_dir = "/mnt/708AC92B8AC8EEA2/R/hand_bacias"
+bacia_filename = os.path.basename(bacia_path)
+output_filename = f"hand_{bacia_filename}"
+output_path = os.path.join(output_dir, output_filename)
+
+os.makedirs(output_dir, exist_ok=True)
+
+
+grid.to_raster(fdir, output_path)
+print(f"HAND raster saved to: {output_path}")
+```
+
+### Etapa 3: Cálculo em Lote do HAND
+
+Este é o bloco final de processamento. Ele automatiza o fluxo de trabalho demonstrado anteriormente para todas as bacias preparadas na Etapa 2. O código itera sobre cada arquivo de DEM por bacia, executa a sequência completa de cálculos do `pysheds` e salva o raster HAND resultante em um diretório de saída. O script também verifica se um arquivo HAND já existe para uma determinada bacia, pulando o processamento para evitar trabalho redundante.
+
+```{python calculo_hand}
+# --- ETAPA 3: CALCULAR O HAND  COM O PYSHEDS ---
+
+# Diretório de saída para os rasters HAND
+hand_output_dir = "/mnt/708AC92B8AC8EEA2/R/anadem_bacias_hand"
+os.makedirs(hand_output_dir, exist_ok=True)
+
+print("\n--- Iniciando Etapa 3: Calculando HAND para cada bacia ---")
+
+# Listar todos os arquivos tif em "anadem_bacias_merged"
+bacia_files = [os.path.join(merged_output_dir, file) for file in os.listdir(merged_output_dir) if file.endswith(".tif")]
+
+for bacia_path in bacia_files:
+    bacia_filename = os.path.basename(bacia_path)
+    output_hand_path = os.path.join(hand_output_dir, bacia_filename.replace('_completa.tif', '_hand.tif'))
+    print(f"\nProcessando: {bacia_filename}")
+
+    if os.path.exists(output_hand_path):
+        print(f"  - Pulando, arquivo HAND já existe: {output_hand_path}")
+        continue
+
+    try:
+        # Get nodata value from the raster itself for each bacia
+        with rasterio.open(bacia_path) as src:
+            nodata_value = src.nodata
+            if nodata_value is None:
+                print(f"Warning: NoData value not found for {bacia_filename}. Using default 0.")
+                nodata_value = 0
+
+        # 1. Criar grid com raster
+        grid = Grid.from_raster(bacia_path, data_name='dem', nodata=nodata_value) # Pass nodata_value
+        dem = grid.dem # Access the DEM already loaded and masked by Grid.from_raster
+
+        # Set any negative DEM values to 0
+        dem[dem < 0] = 0
+
+        # 2. Computar a direção do fluxo de drenagem (LDD)
+        inflated_dem = grid.resolve_flats(dem) # dem is now correctly masked
+        fdir = grid.flowdir(inflated_dem, data_name='fdir')
+
+        # 3. Computar Acúmulo de Drenagem (ACC)
+        acc = grid.accumulation(fdir, data_name='acc')
+
+        # 4. Computar o HAND 
+        # Definir canais de drenagem com base em um limiar de acumulação
+        channels = acc > 200 # Usando o mesmo limiar do teste, ajuste se necessário
+        hand = grid.compute_hand(fdir, inflated_dem, acc, drainage_mask=channels, data_name='hand')
+
+        # 5. Salvar o raster HAND
+        grid.to_raster(hand, output_hand_path, blockxsize=16, blockysize=16)
+        print(f"  - HAND calculado e salvo em: {output_hand_path}")
+
+    except Exception as e:
+        print(f"  - ERRO ao processar {bacia_filename}: {e}")
+
+print("\n--- Etapa 3 Concluída ---")
+```

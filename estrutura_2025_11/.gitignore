@@ -1,0 +1,16 @@
+.DS_Store
+
+# R project files
+.Rproj.user
+.Rhistory
+.RData*
+.Renviron
+
+# Generated data folders
+dados_brutos/
+dados_tratados/
+Mapas/
+
+# Temporary files from scripts
+all_files.txt
+tmp*

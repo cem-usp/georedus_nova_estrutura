@@ -1,0 +1,429 @@
+---
+title: "08.01 - Análise de suscetibilidade a alagamentos e inundações"
+date: "2025-09-25"
+author: "GeoReDUS - Luiz C. Soares"
+format: html 
+output: html_document 
+runtime: shiny
+---
+
+Este documento detalha o processo de download, processamento e visualização de dados do modelo *Height Above the Nearest Drainage* (HAND) para uso na platagorma GeoReDUS, através de múltiplos municípios brasileiros, e sua aplicação para a análise de suscetibilidade a inundações e alagamentos para cada localidade.
+
+# Introdução
+
+# Height Above the Nearest Drainage (HAND)
+
+O modelo "Height Above the Nearest Drainage" (Altura Acima da Drenagem Mais Próxima) foi desenvolvido pelas equipes do "Intituto Nacional de Pesquisas Espaciais" (INPE) e pelo "Insituto Nacional de Pesquisas da Amazônia" (INPA) @rennoHANDNewTerrain2008. A partir de informações extraídas de um modelo digital do terreno (DTM) e da rede de drenagem (direção de fluxo, área de constribuição) da bacia hidrográfica de uma região, é calculada a diferença de altura entre cada unidade de referência e o talvegue (que aponta o nível "normal" de escoamento das águas).
+
+Com essa informação, é possível produzir um mapa de suscetibilidade a inundações, determinando um limiar máximo esperado de aumento do nível da água para uma região, e identificando quais áreas estariam mais suscetíveis caso o nível das águas aumentasse para aquele patamar. O mapa de suscetibilidades resultante pode ser usado como subsídio para a produção de mapas de risco, que levam em conta também as informações relacionadas à vulnerabilidade por fatores sociais e de infraestrutura.
+
+## Origem dos dados
+
+A equipe do "Alaska Satellite Facility" utilizou os dados do "Copernicus Digital Elavation Model" (GLO-30) para calcular o modelo HAND de todo o planeta, com uma cobertura capaz de observar áreas de até 30 metros. Os dados podem ser acessados em: <https://registry.opendata.aws/glo-30-hand/>
+
+Este arquivo apresenta os passos para baixar esses dados para o território brasileiro e produzir mapas de área de inundação para diferentes limiares de elevação acima do nível normal.
+
+## 1. Configuração Inicial
+
+### 1.1. Carregando Pacotes
+
+Primeiramente, carregamos todos os pacotes R necessários para a análise. Eles são responsáveis por manipulação de dados espaciais (`terra`, `sf`, `geobr`), visualização (`ggplot2`, `tidyterra`, `RColorBrewer`), leitura de arquivos (`readxl`) e gerenciamento de caminhos de arquivo (`here`).
+
+```{r setup, message=FALSE, warning=FALSE}
+# Pacotes
+##Geoprocessamento
+library(terra)
+library(geobr)
+library(tidyterra)
+
+#Tratamento de dados
+library(here) 
+library(dplyr)
+
+#Mapas
+library(sf)
+library(ggplot2)
+library(shiny)
+library(png)
+```
+
+## 2. Download dos Dados HAND
+
+Os dados do HAND (derivados do Copernicus GLO-30) estão disponíveis publicamente em um bucket AWS S3. O processo de download é dividido em duas etapas:
+
+1.  **Arquivos Comuns:** Baixar arquivos auxiliares (não-TIF) que são necessários para todas as análises.
+2.  **Arquivos Específicos:** Para cada município, baixar os arquivos `.tif` correspondentes à sua localização geográfica.
+
+### 2.1. Download de Arquivos Comuns
+
+Primeiro, listamos todos os arquivos disponíveis no bucket S3 e salvamos essa lista em `all_files.txt`. Em seguida, filtramos e baixamos apenas os arquivos que não são `.tif`, incluindo o arquivo Readme do projeto com especificações sobre o critério para nomenclatura dos demais arquivos. O código verifica quais arquivos já existem localmente para evitar downloads repetidos.
+
+```{r download-comuns}
+
+# Lista todos os arquivos do bucket S3 (executado apenas uma vez, se o arquivo não existir)
+if (!file.exists('dev/clima/all_files.txt')) {
+  system("aws s3 ls --no-sign-request --recursive s3://glo-30-hand/ > 'dev/clima/all_files.txt' ")
+}
+
+# Define o diretório de destino para os arquivos
+dest_dir_common <- here("dev/clima/dados_brutos/Copernicus")
+dir.create(dest_dir_common, showWarnings = FALSE, recursive = TRUE)
+
+# Processa e baixa arquivos não-tif
+non_tif_files <- system("grep -v '\\.tif' 'dev/clima/all_files.txt' | awk '{print $4}'", intern = TRUE)
+already_downloaded <- list.files(dest_dir_common, recursive = TRUE)
+non_tif_to_download <- setdiff(basename(non_tif_files), basename(already_downloaded))
+
+if (length(non_tif_to_download) > 0) {
+  cat("Baixando arquivos não-TIF comuns...\n")
+  for (file_basename in non_tif_to_download) {
+    original_file_path <- non_tif_files[basename(non_tif_files) == file_basename]
+    if(length(original_file_path) > 0){
+      dest_path <- file.path(dest_dir_common, file_basename)
+      system(paste("aws s3 cp --no-sign-request", paste0("s3://glo-30-hand/", original_file_path[1]), dest_path))
+    }
+  }
+} else {
+  cat("Todos os arquivos não-TIF comuns já foram baixados.\n")
+}
+
+rm()
+```
+
+## 3. Processamento em Lote por Estado
+
+Os arquivos no repositório AWS estão distribuídos em quadrantes que equivalem a um grau de latitude e um de longitude. A requisição ao AWS só permite o download de um por vez.
+
+Para otimizar o tempo de download, serão baixados apenas os arquivos que cobrem o território brasileiro, um estado por vez. Primeiro, listamos os códigos dos estados, para extração da sua área através do pacote ***geobr***:
+
+```{r carrega-ufs}
+
+#Códigos IBGE para as UFs do Brasil
+ufs_codigos <- c(
+# Região Sul
+ # 41, # Paraná (PR)
+  # 42, # Santa Catarina (SC)
+  # 43,  # Rio Grande do Sul (RS)
+
+#Região Sudeste
+  #31, # Minas Gerais (MG)
+  #32, # Espírito Santo (ES)
+  #33, # Rio de Janeiro (RJ)
+  #35, # São Paulo (SP)
+
+#Região Centro-Oeste
+  50, # Mato Grosso do Sul (MS)
+  51, # Mato Grosso (MT)
+  52, # Goiás (GO)
+  53, # Distrito Federal (DF)
+
+  #Região Nordeste
+  21, # Maranhão (MA)
+  22, # Piauí (PI)
+  23, # Ceará (CE)
+  24, # Rio Grande do Norte (RN)
+  25, # Paraíba (PB)
+  26, # Pernambuco (PE)
+  27, # Alagoas (AL)
+  28, # Sergipe (SE)
+  29, # Bahia (BA)
+
+  #Região Norte
+  11, # Rondônia (RO)
+  12, # Acre (AC)
+  16, # Amapá (AP)
+  17, # Tocantins (TO)
+  14, # Roraima (RR)
+  13, # Amazonas (AM)
+  15 # Pará (PA)
+ 
+)
+```
+
+Em seguida, certificamos que existe um diretório para o salvamento dos dados:
+
+```{r cria_diretorio_hand}
+# Cria o diretório de saída para os rasters tratados, se não existir
+
+dir.create(here("dev/clima/dados_tratados/HAND"), showWarnings = FALSE, recursive = TRUE)
+```
+
+> Agora, iniciamos um loop que irá iterar sobre cada código de município da lista `ufs_codigos` . Para cada um, o script executará o download dos arquivos ainda não listados como baixados, e juntará os rasters para criar uma imagem única para cada estado, salva na pasta destino.
+
+```{r loop-municipios}
+
+for (code in ufs_codigos) {
+  
+  # --- OBTENÇÃO DE DADOS E ARQUIVOS DO ESTADO ---
+  
+  estado_sf <- read_state(code_state = code, year = 2020, showProgress = FALSE)
+  estado_nome <- unique(estado_sf$name_state)
+  estado_sigla <- unique(estado_sf$abbrev_state)
+
+    #Verifica se o estado já foi processado, a partir do documento em "dados_tratados/HAND", e pula se já tiver sido:
+  if (file.exists(here("dev/clima/dados_tratados/HAND", paste0(estado_sigla, "_Copernicus_HAND.tif")))) {
+    next
+  } 
+
+  estado_bbox <- sf::st_bbox(estado_sf)
+  
+  cat(paste("Estado:", estado_nome, "(", estado_sigla, ")\n"))
+
+  # Gera os padrões de latitude e longitude para buscar os arquivos .tif corretos
+  lat_nums <- seq(from = floor(abs(estado_bbox["ymax"])), to = ceiling(abs(estado_bbox["ymin"])))
+  lat_pattern <- paste0("S", sprintf("%02d", lat_nums), "_00", collapse = "|")
+  
+  lon_nums <- seq(from = floor(abs(estado_bbox["xmax"])), to = ceiling(abs(estado_bbox["xmin"])))
+  lon_pattern <- paste0("W0", sprintf("%02d", lon_nums), "_00", collapse = "|")
+  
+  grep_pattern <- paste0("Copernicus_DSM_COG_10_(", lat_pattern, ")_(", lon_pattern, ")_HAND\\.tif")
+  command <- paste0("grep -E '", grep_pattern, "' all_files.txt | awk '{print $4}'")
+  
+  estado_tif_files <- system(command, intern = TRUE)
+  
+  # --- VERIFICA SE ARQUIVOS FORAM ENCONTRADOS ---
+  if (length(estado_tif_files) == 0) {
+    cat(paste("Nenhum arquivo TIF encontrado para o estado:", estado_nome, ". Pulando para o próximo.\n"))
+    next
+  }
+  
+  #Cria pasta temporária dentro de Dados/Copernicus com o nome do estado
+  dest_dir <- here("dev/clima/dados_brutos/Copernicus", paste0("temp_", estado_sigla))
+  dir.create(dest_dir, showWarnings = FALSE, recursive = TRUE) 
+
+  # Baixa os arquivos TIF específicos do estado, se necessário
+  already_downloaded <- list.files(dest_dir, recursive = TRUE)
+  tif_to_download <- setdiff(basename(estado_tif_files), basename(already_downloaded))
+  
+  if (length(tif_to_download) > 0) {
+    cat(paste("Encontrados", length(tif_to_download), "arquivos TIF para baixar para", estado_nome, "...\n"))
+    for (file_basename in tif_to_download) {
+      original_file_path <- estado_tif_files[basename(estado_tif_files) == file_basename]
+       if(length(original_file_path) > 0){
+        dest_path <- file.path(dest_dir, file_basename)
+        system(paste("aws s3 cp --no-sign-request", paste0("s3://glo-30-hand/", original_file_path[1]), dest_path))
+      }
+    }
+  } else {
+    cat("Todos os arquivos TIF para", estado_nome, "já foram baixados.\n")
+  }
+
+  # --- MOSAICO E PROCESSAMENTO DO RASTER ---
+  
+  cat("Criando mosaico...\n")
+  
+  # Define o caminho para o raster final do estado
+  output_raster_path <- here("dev/clima/dados_tratados/HAND", paste0(estado_sigla, "_Copernicus_HAND.tif"))
+
+  if (length(estado_tif_files) == 1) {
+    # Se houver apenas um arquivo, copia e renomeia
+    file.copy(file.path(dest_dir, basename(estado_tif_files[1])), output_raster_path, overwrite = TRUE)
+  } else {
+    # Se houver múltiplos arquivos, cria o mosaico
+    tiff_paths_estado <- file.path(dest_dir, basename(estado_tif_files))
+    rasters <- lapply(tiff_paths_estado, terra::rast)
+    mosaic_raster <- do.call(mosaic, c(rasters, fun = mean))
+    
+    # Salva o raster unido com nome dinâmico
+    writeRaster(mosaic_raster, output_raster_path, overwrite = TRUE)
+  }
+  
+  #Apaga a pasta temporária do estado para economizar espaço na memória do PC
+  unlink(dest_dir, recursive = TRUE)
+
+
+  cat(paste("Processamento para", estado_nome, "concluído. Raster salvo em:", output_raster_path, "\n"))
+}
+
+cat("\n--- Todos os estados foram processados. ---\n")
+
+rm(estado_sf, already_downloaded, code, dest_dir_common, estado_nome, estado_sigla, non_tif_files, non_tif_to_download, ufs_codigos)
+```
+
+## 4 Plotando mapa
+
+> Por fim, produzimos um código para produzir os mapas de suscetibilidade a inundaçãoes para diferentes municípios. Primeiro, carregamos as informações dos municípios utilizando o pacote `geobr`. Depois, criamos uma função para que o mapa seja produzido após o usuário escolher um município e uma altura máxima de inundação.
+
+### Baixando dados dos municípios
+
+```{r baixando_municipios}
+# Para otimizar o aplicativo Shiny, carregamos os dados de todos os municípios uma única vez.
+# Isso evita downloads repetidos a cada interação do usuário.
+all_municipios <- read_municipality(year = 2020, showProgress = FALSE)
+```
+
+### Função para gerar mapa
+
+```{r plotagem-mapa}
+#Cria função para criar os mapas a partir das informações "Código IBGE do município" e "altura máxima de inundação"
+mapa_HAND <- function(codi_muni, alt_max){
+  # Levantando informações sobre o mapa do município
+  munic_shp <- all_municipios %>%
+    filter(code_muni == codi_muni)
+  
+  # Verifica se o shapefile do município foi carregado
+  if (is.null(munic_shp) || nrow(munic_shp) == 0) {
+    stop("Could not load data for the selected municipality. Check the internet connection or the municipality code.")
+  }
+  
+  #Identificando o estado do município a partir das informações de geobr
+  munic_uf <- unique(munic_shp$abbrev_state)
+
+  #Identificando o nome do município
+  munic_nome <- unique(munic_shp$name_muni)
+
+  #Selecionando o arquivo do respectivo Estado na pasta "dev/clima/dados_tratados/HAND"
+  uf_raster_path <- file.path(here("dev/clima/dados_tratados/HAND"), paste0(munic_uf, "_Copernicus_HAND.tif"))
+  uf_raster <- terra::rast(uf_raster_path)
+
+  #Cortando a área do raster que corresponde aos limites do respectivo município
+  munic_raster <- terra::crop(uf_raster, munic_shp)
+
+  #Criando a paleta de cores:
+  # Reclassificando o raster para criar categorias discretas
+  # 1: < 1m (Cinza escuro), 2: 1m a alt_max (Azul escuro), 3: > alt_max (Branco)
+  munic_raster_cat <- ifel(munic_raster < 1, 1, 
+                      ifel(munic_raster <= alt_max, 2, 3))
+  munic_raster_cat <- as.factor(munic_raster_cat)
+  
+  paleta_inundacao <- c("1" = "darkgrey", "2" = "darkblue", "3" = "white")
+
+#Criando o mapa
+  p_mapa <- ggplot() +
+    geom_spatraster(data = munic_raster_cat) +
+    geom_sf(data = munic_shp, fill = NA, color = "black", size = 2) +
+    scale_fill_manual(values = paleta_inundacao,
+                      labels = c("< 1m", paste0("1-", alt_max, "m"), paste0("> ", alt_max, "m")),
+                      na.value = "transparent")+
+    labs(title = paste("HAND Copernicus -", munic_nome, "-", alt_max, "m"),
+         fill = "Nível de inundação (m)") +
+    theme_minimal()+
+    theme(legend.position = "bottom",
+          text = element_text(size = 30),
+          axis.text = element_text(size = 30),
+          legend.text = element_text(size = 30),
+          legend.title = element_text(size = 30),
+          plot.title = element_text(size = 40, face = "bold"),
+          legend.key = element_rect(color = "black", size = 2),
+          axis.title = element_blank())
+
+  # Retorna o objeto do mapa para ser usado no Shiny
+  return(p_mapa)
+}
+
+         
+```
+
+### Criando interface de teste:
+
+Agora, criamos uma interface de mapa interativa para que a pessoa escolha o estado, o município e a altura máxima (de 1 a 7) com uma caixa de seleções. A partir disso, a função é puxada, e a combinação dos valores escolhidos é exibida.
+
+```{r interface_teste}
+
+# Interface para seleção de parâmetros e visualização do mapa
+ui <- fluidPage(
+  titlePanel("Visualizador de Mapas HAND"),
+  
+  sidebarLayout(
+    sidebarPanel(
+      # Seletor de estado
+      selectInput("estado", 
+                 "Selecione o Estado:",
+                 choices = sort(c("AC", "AL", "AP", "AM", "BA", "CE", "DF", "ES", "GO", 
+                                  "MA", "MT", "MS", "MG", "PA", "PB", "PR", "PE", "PI", 
+                                  "RJ", "RN", "RS", "RO", "RR", "SC", "SP", "SE", "TO"))
+      ),
+      
+      # Seletor de município (será atualizado baseado no estado)
+      uiOutput("municipio_ui"),
+      
+      # Seletor de altura máxima
+      sliderInput("altura", 
+                 "Altura máxima de inundação (m):",
+                 min = 1, 
+                 max = 7,
+                 value = 3,
+                 step = 1),
+      
+      # Botão para gerar mapa
+      actionButton("gerar", "Gerar Mapa")
+    ),
+    
+    mainPanel(
+      # Área para exibir o mapa
+      plotOutput("mapa", height = 920, width = 1080)
+    )
+  )
+)
+server <- function(input, output, session) {
+  
+  # Atualiza lista de municípios quando estado é selecionado
+  output$municipio_ui <- renderUI({
+    # Obtém municípios do estado selecionado
+    req(input$estado) # Garante que input$estado está disponível
+    municipios <- all_municipios %>%
+      filter(abbrev_state == input$estado) %>% # Filtra os dados já carregados
+      arrange(name_muni)
+
+    selectInput("municipio",
+                "Selecione o Município:",
+                choices = setNames(municipios$code_muni, municipios$name_muni))
+  })
+  
+  # Cria um objeto reativo que gera o mapa quando o botão "gerar" é clicado
+  map_plot <- eventReactive(input$gerar, {
+    # Garante que os inputs necessários estão disponíveis
+    req(input$municipio, input$altura, input$estado)
+    
+    codi_muni <- input$municipio
+    alt_max <- as.numeric(input$altura)
+    
+    # Mostra uma notificação ao usuário
+    showNotification("Gerando mapa...", duration = 3, type = "message")
+    
+    # Chama a função para gerar o objeto ggplot do mapa
+    p_mapa <- mapa_HAND(codi_muni = codi_muni, alt_max = alt_max)
+    
+    # Define o caminho do arquivo de saída
+    output_map_path <- here("dev/clima/mapas/HAND", input$estado, paste0("HAND_Copernicus__", codi_muni, "_", alt_max, ".png"))
+    
+    # Verifica se o arquivo de imagem do mapa já existe
+    if (!file.exists(output_map_path)) {
+      # Cria o diretório se não existir
+      dir.create(dirname(output_map_path), showWarnings = FALSE, recursive = TRUE)
+      
+      # Salva o mapa em um arquivo PNG
+      ggsave(filename = output_map_path, plot = p_mapa, width = 10000, height = 8000, units = "px", dpi = 300, limitsize = FALSE)
+    }
+    
+    # Retorna o objeto ggplot para ser renderizado
+    return(p_mapa+
+    theme(legend.position = "bottom",
+          text = element_text(size = 15),
+          axis.text = element_text(size = 15),
+          legend.text = element_text(size = 20),
+          legend.title = element_text(size = 10),
+          plot.title = element_text(size = 20, face = "bold"),
+          legend.key = element_rect(color = "black", size = 1),
+          axis.title = element_blank()))
+  })
+
+  # Renderiza o mapa na UI
+  output$mapa <- renderPlot({
+    map_plot()
+  })
+}
+```
+
+### Executando app
+
+```{r executando_app}
+# Executa o aplicativo
+shinyApp(ui, server)
+```
+
+## 6. Conclusão
+
+Ao final da execução, teremos os rasters de HAND para cada município na pasta `dados_tratados` e os mapas correspondentes em formato PNG na pasta `Mapas`. Este fluxo de trabalho automatizado facilita a análise de suscetibilidade a inundações para um grande número de localidades de forma eficiente.
+
+## Referências
